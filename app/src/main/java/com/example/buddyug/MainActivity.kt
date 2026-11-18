@@ -21,6 +21,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -356,6 +357,16 @@ class MainActivity : BuddyActivity() {
                     Thread.sleep(500)
                     continue
                 }
+                // Duo avec Reachy Mini : requêtes de l'orchestrateur (StateServer /api/duo/*).
+                duoQueue.poll()?.let { req ->
+                    handleDuo(req)
+                    continue
+                }
+                // Reachy parle : on n'écoute pas, sinon Buddy lui répondrait comme à un visiteur.
+                if (System.currentTimeMillis() < duoHoldUntil) {
+                    Thread.sleep(150)
+                    continue
+                }
                 when (pendingArucoId.getAndSet(null)) {
                     Cards.PLAY_PROFILE -> { runProfileGame(); continue }
                     Cards.PLAY_QUIZ -> { runQuizGame(); continue }
@@ -370,7 +381,7 @@ class MainActivity : BuddyActivity() {
                 }
                 broadcastState("listening")
                 mainHandler.post { BuddySDK.UI.setMood(FacialExpression.LISTENING, 0.5, null) }
-                val heard = listenOnce()
+                val heard = listenOnce()?.let(::fixNames)
                 if (heard.isNullOrBlank()) {
                     Thread.sleep(200)
                     continue
@@ -414,6 +425,53 @@ class MainActivity : BuddyActivity() {
                 Thread.sleep(300)
             }
         }
+    }
+
+    // --- Duo avec Reachy Mini ---
+
+    /** Exécuté par la boucle de conversation (seule propriétaire du micro et de la voix). */
+    private fun handleDuo(req: DuoRequest) {
+        try {
+            when (req.kind) {
+                "say" -> {
+                    broadcastState("speaking", response = req.text)
+                    speakSync(req.text)
+                    req.result.put("response", req.text)
+                }
+                "ask" -> {
+                    val heard = "Reachy : ${req.text}"
+                    Log.i(TAG, "Duo : $heard")
+                    broadcastState("thinking", heard = heard)
+                    mainHandler.post { BuddySDK.UI.setMood(FacialExpression.THINKING, 0.5, null) }
+                    var response = askGroq(heard)
+                    wanderer?.let { w ->
+                        val (action, text) = w.extractTag(response)
+                        if (action != null) w.handle(action)
+                        response = text
+                    }
+                    if (response.isNotBlank()) {
+                        broadcastState("speaking", heard = heard, response = response)
+                        speakSync(response)
+                    }
+                    req.result.put("response", response)
+                }
+                "note" -> conversationHistory.put(JSONObject().apply {
+                    put("role", "user")
+                    put("content", "(Reachy a dit aux visiteurs : « ${req.text} »)")
+                })
+            }
+            // Laisse à Reachy le temps de répondre sans que Buddy l'écoute.
+            if (req.holdAfterMs > 0) duoHoldUntil = System.currentTimeMillis() + req.holdAfterMs
+        } catch (e: Exception) {
+            Log.e(TAG, "Requête duo ${req.kind} échouée", e)
+            req.result.put("error", e.toString())
+        } finally {
+            req.done.countDown()
+        }
+    }
+
+    private fun stopListening() {
+        try { currentSttTask?.stop() } catch (e: Exception) { /* déjà arrêtée */ }
     }
 
     // --- Jeux à marqueurs (contenu : MarkerGames.kt) ---
@@ -635,8 +693,47 @@ class MainActivity : BuddyActivity() {
         httpClient.newCall(request).execute().use { return it.code to (it.body?.string() ?: "") }
     }
 
+    /** Requête de l'orchestrateur duo, traitée par la boucle de conversation. */
+    class DuoRequest(val kind: String, val text: String, val holdAfterMs: Long) {
+        val result = JSONObject()
+        val done = CountDownLatch(1)
+    }
+
     companion object {
         private const val TAG = "BuddyUG"
+
+        // Duo avec Reachy Mini (routes /api/duo/* de StateServer).
+        private val duoQueue = LinkedBlockingQueue<DuoRequest>()
+        @Volatile private var duoHoldUntil = 0L
+        private const val DUO_MAX_HOLD_MS = 30_000L
+        private const val DUO_WAIT_S = 60L
+
+        /** Appelé par StateServer (thread HTTP) : met la requête en file et attend sa fin si besoin. */
+        fun submitDuo(kind: String, body: JSONObject): JSONObject {
+            val activity = current ?: throw IllegalStateException("Buddy pas prêt")
+            val holdAfter = body.optLong("hold_after_ms", 0L).coerceIn(0L, DUO_MAX_HOLD_MS)
+            when (kind) {
+                "hold" -> {
+                    val ms = body.optLong("ms", 0L).coerceIn(0L, DUO_MAX_HOLD_MS)
+                    duoHoldUntil = System.currentTimeMillis() + ms
+                    activity.stopListening()
+                    return JSONObject().put("ok", true).put("hold_ms", ms)
+                }
+                "ask", "say", "note" -> {
+                    val text = body.optString("text").trim()
+                    require(text.isNotEmpty()) { "champ \"text\" vide" }
+                    val req = DuoRequest(kind, text, holdAfter)
+                    duoQueue.put(req)
+                    if (kind == "note") return JSONObject().put("ok", true)
+                    activity.stopListening() // libère la boucle si elle attend un visiteur
+                    if (!req.done.await(DUO_WAIT_S, TimeUnit.SECONDS)) {
+                        return JSONObject().put("error", "Buddy occupé (timeout)")
+                    }
+                    return req.result
+                }
+                else -> throw IllegalArgumentException("route inconnue : /api/duo/$kind")
+            }
+        }
 
         /** Activité au premier plan la plus récente (BuddyOS en recrée souvent une nouvelle). */
         @Volatile private var current: MainActivity? = null
@@ -675,6 +772,7 @@ class MainActivity : BuddyActivity() {
             "Bac+2" to "bac plus 2",
             "Bac+3" to "bac plus 3",
             "Bac+5" to "bac plus 5",
+            "Reachy" to "Ritchi", // sinon lu « Réachi »
         )
 
         private val PRONUNCIATION_RULES = PRONUNCIATIONS.entries
@@ -682,6 +780,17 @@ class MainActivity : BuddyActivity() {
             .map { (word, spoken) ->
                 Regex("(?<![\\p{L}\\d])${Regex.escape(word)}(?![\\p{L}\\d])", RegexOption.IGNORE_CASE) to spoken
             }
+
+        /**
+         * La reconnaissance vocale Google (français) ne connaît pas « Reachy » : elle écrit
+         * Ritchie, Richie, Rishi… On remet le bon nom avant le LLM et l'écran de diffusion.
+         */
+        private val REACHY_MISHEARD = Regex(
+            "(?<![\\p{L}\\d])(r[ie]e?a?t?ch(?:ie|y|i|ee)|rishi|ricci|reechy)(?![\\p{L}\\d])",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun fixNames(heard: String): String = REACHY_MISHEARD.replace(heard, "Reachy")
 
         /** Texte tel qu'il doit être prononcé par Buddy. */
         fun forSpeech(text: String): String =

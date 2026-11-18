@@ -153,6 +153,18 @@ Deux jeux, lancés en montrant une carte à Buddy. Les cartes sont dans `cards/c
 
 Le contenu des jeux (questions, profils, affirmations du quiz) est dans `MarkerGames.kt`. Les infos Epitech qu'il contient reprennent celles, vérifiées, du prompt : n'y ajouter que des faits vérifiés sur epitech.eu.
 
+## Duo avec Reachy Mini
+
+Buddy fait équipe avec Reachy Mini, un petit robot de Pollen Robotics / Hugging Face. L'orchestrateur tourne sur le Mac, dans le repo voisin `Reachy-Mini` (`scripts/duo.py`, doc `docs/duo.md`) : Reachy imite Buddy, glisse des remarques après ses réponses, et les deux lancent des sketchs quand personne ne parle.
+
+Côté Buddy :
+- **Prompt** : section « TON ACOLYTE REACHY » dans `SystemPrompt.kt`, commune à tous les flavors. Un message qui commence par `Reachy :` vient de Reachy, pas d'un visiteur.
+- **Routes HTTP** sur le port 8080 (`StateServer.kt`, en `POST` JSON avec `Content-Type: application/json`), exécutées par la boucle de conversation (`MainActivity.submitDuo` / `handleDuo`) :
+  - `/api/duo/ask {"text", "hold_after_ms"?}` : Buddy répond à Reachy à voix haute et renvoie `{"response"}` ;
+  - `/api/duo/say {"text"}` : Buddy dit ce texte tel quel ;
+  - `/api/duo/note {"text"}` : ajoute à l'historique ce que Reachy a dit aux visiteurs ;
+  - `/api/duo/hold {"ms"}` : Buddy n'écoute pas pendant que Reachy parle (30 s max).
+
 ## Limitations connues
 
 Le scan de marqueurs a d'abord été tenté en QR code générique (`getListOfQRCodes`) puis en dictionnaire ArUco `DICT_6X6_250` — les deux ont échoué en test réel. Le diagnostic final (2026-07-13/14) a identifié plusieurs causes cumulées, toutes corrigées :

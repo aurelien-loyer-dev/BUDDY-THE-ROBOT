@@ -43,6 +43,7 @@ class StateServer(private val context: Context, port: Int) : NanoWSD(port) {
     override fun openWebSocket(handshake: NanoHTTPD.IHTTPSession): WebSocket = ClientSocket(handshake)
 
     override fun serveHttp(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        if (session.uri.startsWith("/api/duo/")) return serveDuo(session)
         var uri = session.uri
         if (uri.isBlank() || uri == "/") uri = "/index.html"
         val assetPath = "web$uri"
@@ -55,6 +56,35 @@ class StateServer(private val context: Context, port: Int) : NanoWSD(port) {
                 "text/plain",
                 "404 Not Found: $uri (page pas encore exportée dans assets/web ? lancer `npm run android` dans display/)"
             )
+        }
+    }
+
+    /**
+     * Routes du duo Buddy + Reachy Mini (orchestrateur : repo Reachy-Mini, scripts/duo.py).
+     * POST JSON, réponse JSON. Le travail est fait par la boucle de conversation
+     * (MainActivity.submitDuo), qui possède le micro et la synthèse vocale.
+     *   /api/duo/ask   {"text"}        Reachy parle à Buddy, Buddy répond à voix haute → {"response"}
+     *   /api/duo/say   {"text"}        Buddy dit ce texte tel quel
+     *   /api/duo/note  {"text"}        ajoute ce que Reachy a dit aux visiteurs à l'historique
+     *   /api/duo/hold  {"ms"}          Buddy n'écoute pas pendant ms (pendant que Reachy parle)
+     */
+    private fun serveDuo(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        fun json(status: NanoHTTPD.Response.Status, obj: JSONObject) =
+            newFixedLengthResponse(status, "application/json", obj.toString())
+        if (session.method != NanoHTTPD.Method.POST) {
+            return json(NanoHTTPD.Response.Status.METHOD_NOT_ALLOWED, JSONObject().put("error", "POST attendu"))
+        }
+        return try {
+            val files = HashMap<String, String>()
+            session.parseBody(files)
+            val body = JSONObject(files["postData"] ?: "{}")
+            val kind = session.uri.removePrefix("/api/duo/").trim('/')
+            val result = MainActivity.submitDuo(kind, body)
+            json(NanoHTTPD.Response.Status.OK, result)
+        } catch (e: IllegalArgumentException) {
+            json(NanoHTTPD.Response.Status.BAD_REQUEST, JSONObject().put("error", e.message))
+        } catch (e: Exception) {
+            json(NanoHTTPD.Response.Status.INTERNAL_ERROR, JSONObject().put("error", e.toString()))
         }
     }
 
