@@ -40,12 +40,13 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class MainActivity : BuddyActivity() {
 
-    private val httpClient = OkHttpClient()
+    // Plafond par requête Groq : une réponse qui traîne ne doit jamais figer la conversation.
+    private val httpClient = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
     private val conversationHistory = JSONArray()
     private val isListening = AtomicBoolean(false)
     private val isSpeaking = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var isPaused = false
+    @Volatile private var isPaused = false
     @Volatile private var currentSttTask: STTTask? = null
     @Volatile private var sdkInitialized = false
 
@@ -191,10 +192,18 @@ class MainActivity : BuddyActivity() {
     private fun broadcastState(
         state: String, heard: String? = null, response: String? = null,
         marker: Int? = null, game: JSONObject? = null, handoff: String? = null, turn: String? = null,
+        speaker: String? = null, heardFrom: String? = null, chat: String? = null,
     ) {
         val server = stateServer ?: return
         server.broadcast(JSONObject().apply {
             put("state", state)
+            // "chat": "start" / "stop" : discussion sans fin Buddy–Reachy (lu par duo.py).
+            if (chat != null) put("chat", chat)
+            // Duo : "speaker": "reachy" = c'est Reachy qui dit `response` (pas Buddy) ;
+            // "heardFrom": "reachy" = `heard` vient de Reachy, pas d'un visiteur. L'écran affiche
+            // alors Reachy comme un interlocuteur à part entière.
+            if (speaker != null) put("speaker", speaker)
+            if (heardFrom != null) put("heardFrom", heardFrom)
             if (turn != null) put("turn", turn)
             // "reachy" : Buddy passe la parole à Reachy (lu par l'orchestrateur duo, ignoré par l'écran)
             if (handoff != null) put("handoff", handoff)
@@ -360,7 +369,10 @@ class MainActivity : BuddyActivity() {
         broadcastState("speaking", response = greeting)
         speakSync(greeting)
 
+        loopThread = Thread.currentThread()
+        Thread({ loopWatchdog() }, "loop-watchdog").start()
         while (true) {
+            loopTickAt = System.currentTimeMillis()
             // L'activité a été remplacée par une nouvelle : sa propre boucle a pris le relais
             // (sinon deux boucles se disputaient le micro et répondaient en double).
             if (current !== this) {
@@ -391,7 +403,21 @@ class MainActivity : BuddyActivity() {
                     continue
                 }
                 // Reachy parle : on n'écoute pas, sinon Buddy lui répondrait comme à un visiteur.
-                if (System.currentTimeMillis() < duoHoldUntil) {
+                // Sauf pendant une discussion Buddy–Reachy : Buddy écoute pour entendre « stop »
+                // (le reste, souvent la voix de Reachy, est ignoré plus bas).
+                if (duoChatActive && !duoAlive()) {
+                    Log.w(TAG, "Discussion Buddy–Reachy arrêtée : l'orchestrateur ne répond plus")
+                    endDuoChat("orchestrateur arrêté")
+                }
+                // Discussion limitée à 5 min : ensuite, place aux visiteurs.
+                if (duoChatActive && System.currentTimeMillis() - duoChatStartedAt > DUO_CHAT_MAX_MS) {
+                    endDuoChat("5 min écoulées")
+                    val reply = "Bon, on a assez papoté ! Place aux visiteurs : posez-nous vos questions."
+                    broadcastState("speaking", response = reply)
+                    speakSync(reply)
+                    continue
+                }
+                if (System.currentTimeMillis() < duoHoldUntil && !duoChatActive) {
                     Thread.sleep(150)
                     continue
                 }
@@ -409,12 +435,28 @@ class MainActivity : BuddyActivity() {
                 }
                 broadcastState("listening")
                 setMoodSafe(FacialExpression.LISTENING)
-                val heard = listenOnce()?.let(::fixNames)
+                // Question posée pendant la discussion Buddy–Reachy (elle l'a arrêtée) : on y répond.
+                val heard = pendingVisitorQuestion?.also { pendingVisitorQuestion = null } ?: listenOnce()?.let(::fixNames)
                 if (heard.isNullOrBlank()) {
                     Thread.sleep(200)
                     continue
                 }
                 Log.i(TAG, "Entendu : « $heard »")
+                // « Discute avec Reachy » / « stop » : discussion sans fin entre les deux robots.
+                when (chatCommand(heard)) {
+                    ChatCommand.START -> { startDuoChat(); continue }
+                    ChatCommand.STOP -> { stopDuoChat(); continue }
+                    null -> if (duoChatActive) {
+                        // Le micro de Buddy entend aussi Reachy : ce qui ressemble à une de ses
+                        // répliques récentes (ou un bout de phrase) est ignoré. Le reste est un
+                        // visiteur qui pose une question : on coupe la discussion et Buddy répond.
+                        if (soundsLikeReachy(heard) || heard.trim().split(Regex("\\s+")).size < 3) {
+                            Log.i(TAG, "Discussion Buddy–Reachy : « $heard » ignoré (voix de Reachy ou bruit)")
+                            continue
+                        }
+                        endDuoChat("question d'un visiteur")
+                    }
+                }
                 // Balade : commandes vocales (suis-moi, stop, balade), sinon Buddy
                 // s'arrête et se tourne vers la personne avant de répondre.
                 wanderer?.let { w ->
@@ -482,15 +524,28 @@ class MainActivity : BuddyActivity() {
                     // ask : Reachy parle à Buddy. cue : consigne de l'orchestrateur (Buddy lance un échange).
                     val heard = if (req.kind == "ask") "Reachy : ${req.text}" else "(Consigne : ${req.text})"
                     Log.i(TAG, "Duo : $heard")
-                    broadcastState("thinking", heard = if (req.kind == "ask") heard else null)
+                    // Écran : Reachy parle (il vient de commencer sa réplique), Buddy réfléchit en coulisse.
+                    if (req.kind == "ask") broadcastState("speaking", response = req.text, speaker = "reachy")
+                    else broadcastState("thinking")
                     setMoodSafe(FacialExpression.THINKING)
                     var response = ""
                     // [REACHY] = Buddy rend la parole à Reachy (il lui pose une question) ; sans balise,
                     // la réplique de Buddy clôt l'échange et Reachy se tait.
                     // Le LLM répond parfois juste « [REACHY] » ou « Reachy, à toi ! » : rien à dire,
                     // on relance alors une fois avec une consigne explicite.
+                    // Discussion sans fin : Buddy relance toujours, pour que l'échange ne s'arrête pas.
+                    val chatHint = when {
+                        duoChatActive && req.kind == "ask" ->
+                            " (Vous discutez librement tous les deux devant les visiteurs : réponds-lui en une ou deux phrases courtes, puis relance avec une question ou une idée. Mets [REACHY] au début.)"
+                        // Buddy avait posé une question ou une devinette à Reachy : il valide sa réponse.
+                        req.validate == "last" ->
+                            " (Tu lui avais posé une question ou une devinette : réagis à sa réponse. Si elle avait une bonne réponse (devinette, quiz), dis-lui clairement s'il a juste ou faux et donne la bonne réponse s'il s'est trompé ; sinon réagis avec humour. Une ou deux phrases avec une petite chute. Ne lui repasse pas la parole : pas de [REACHY].)"
+                        req.validate == "more" ->
+                            " (Tu lui avais posé une question ou une devinette : réagis d'abord à sa réponse (juste ou faux si elle avait une bonne réponse), puis réponds à ce qu'il te dit.)"
+                        else -> ""
+                    }
                     for (attempt in 0..1) {
-                        val prompt = if (attempt == 0) heard
+                        val prompt = if (attempt == 0) heard + chatHint
                             else "(Consigne : réponds vraiment à ce que Reachy vient de dire, en une phrase courte et drôle. Mets [REACHY] au début seulement si tu lui poses une question.)"
                         val (callReachy, withoutTag) = extractReachyTag(askGroq(prompt))
                         response = withoutTag
@@ -512,18 +567,33 @@ class MainActivity : BuddyActivity() {
                     // de Reachy pendant que Buddy parle ; Buddy attend que Reachy ait fini (speakAt).
                     if (req.async) req.done.countDown()
                     val wait = req.speakAt - System.currentTimeMillis()
-                    if (wait > 0) Thread.sleep(wait.coerceAtMost(DUO_MAX_HOLD_MS))
+                    if (wait > 0) {
+                        // Discussion : pendant que Reachy dit sa réplique, Buddy écoute (« stop »,
+                        // question d'un visiteur). Avant, il attendait sans rien entendre.
+                        if (req.chat && duoChatActive) listenDuringReachy(req.speakAt.coerceAtMost(System.currentTimeMillis() + DUO_MAX_HOLD_MS))
+                        else Thread.sleep(wait.coerceAtMost(DUO_MAX_HOLD_MS))
+                    }
+                    // Discussion arrêtée pendant la réplique de Reachy : Buddy ne lui répond plus.
+                    if (req.chat && req.kind == "ask" && !duoChatActive) {
+                        req.result.put("response", "").put("chat", "stop")
+                        return
+                    }
                     if (response.isNotBlank()) {
-                        broadcastState("speaking", heard = if (req.kind == "ask") heard else null, response = response)
+                        if (req.kind == "ask") broadcastState("speaking", heard = req.text, heardFrom = "reachy", response = response)
+                        else broadcastState("speaking", response = response)
                         speakSync(response)
                     }
                     // Signal de fin de réplique (champ "turn") : Reachy peut enchaîner aussitôt.
                     broadcastState("listening", turn = "buddy_done")
                 }
-                "note" -> conversationHistory.put(JSONObject().apply {
-                    put("role", "user")
-                    put("content", "(Reachy a dit aux visiteurs : « ${req.text} »)")
-                })
+                "note" -> {
+                    conversationHistory.put(JSONObject().apply {
+                        put("role", "user")
+                        put("content", "(Reachy a dit aux visiteurs : « ${req.text} »)")
+                    })
+                    // Reachy s'adresse aux visiteurs (envoyé quand il commence à parler) : à l'écran.
+                    broadcastState("speaking", response = req.text, speaker = "reachy")
+                }
             }
             // Laisse à Reachy le temps de répondre sans que Buddy l'écoute.
             if (req.holdAfterMs > 0) duoHoldUntil = System.currentTimeMillis() + req.holdAfterMs
@@ -550,8 +620,83 @@ class MainActivity : BuddyActivity() {
         broadcastState("listening", heard = heard, response = line.ifBlank { null }, handoff = "reachy")
     }
 
+    /**
+     * « Discute avec Reachy » : l'orchestrateur (duo.py) lance une discussion sans fin entre les
+     * deux robots (signal "chat": "start" sur le WebSocket), jusqu'à « stop ».
+     */
+    private fun startDuoChat() {
+        if (!duoAlive()) {
+            val reply = "Reachy n'est pas connecté pour l'instant, je ne peux pas discuter avec lui."
+            broadcastState("speaking", response = reply)
+            speakSync(reply)
+            return
+        }
+        Log.i(TAG, "Discussion Buddy–Reachy : début (5 min max)")
+        duoChatActive = true
+        duoChatStartedAt = System.currentTimeMillis()
+        broadcastState("listening", chat = "start")
+    }
+
+    /** « Stop » dit pendant la discussion. */
+    private fun stopDuoChat() {
+        endDuoChat("« stop »")
+        val reply = "D'accord, on arrête de papoter ! Je vous écoute."
+        broadcastState("speaking", response = reply)
+        speakSync(reply)
+    }
+
+    /** Fin de la discussion (stop, question d'un visiteur, 5 min) : duo.py arrête Reachy ("chat": "stop"). */
+    private fun endDuoChat(reason: String) {
+        if (!duoChatActive) return
+        Log.i(TAG, "Discussion Buddy–Reachy : fin ($reason)")
+        duoChatActive = false
+        broadcastState("listening", chat = "stop")
+        duoHoldUntil = 0L
+        // Une réplique de Buddy déjà demandée ne doit pas être dite après la fin.
+        val pending = duoQueue.filter { it.chat && it.kind == "ask" }
+        pending.forEach { req ->
+            if (duoQueue.remove(req)) {
+                req.result.put("response", "").put("chat", "stop")
+                req.done.countDown()
+            }
+        }
+    }
+
+    /** Écoute coupée volontairement (Reachy parle, requête duo…) : ce n'est pas un échec d'écoute. */
+    @Volatile private var listenStoppedOnPurpose = false
+
     private fun stopListening() {
+        if (currentSttTask != null) listenStoppedOnPurpose = true
         try { currentSttTask?.stop() } catch (e: Exception) { /* déjà arrêtée */ }
+    }
+
+    /** Question d'un visiteur entendue pendant la discussion : la boucle y répond au tour suivant. */
+    @Volatile private var pendingVisitorQuestion: String? = null
+
+    /**
+     * Discussion Buddy–Reachy : Buddy écoute jusqu'à [until] (fin de la réplique de Reachy).
+     * « Stop » arrête la discussion ; une vraie question (pas la voix de Reachy) aussi, et Buddy
+     * y répondra ; le reste est ignoré.
+     */
+    private fun listenDuringReachy(until: Long) {
+        while (duoChatActive && System.currentTimeMillis() < until - 500) {
+            val heard = listenOnce(until - System.currentTimeMillis())?.let(::fixNames)
+            if (heard.isNullOrBlank()) continue
+            Log.i(TAG, "Entendu pendant la discussion : « $heard »")
+            when (chatCommand(heard)) {
+                ChatCommand.STOP -> { stopDuoChat(); return }
+                ChatCommand.START -> {}
+                null -> if (soundsLikeReachy(heard) || heard.trim().split(Regex("\\s+")).size < 3) {
+                    Log.i(TAG, "Discussion Buddy–Reachy : « $heard » ignoré (voix de Reachy ou bruit)")
+                } else {
+                    endDuoChat("question d'un visiteur")
+                    pendingVisitorQuestion = heard
+                    return
+                }
+            }
+        }
+        val left = until - System.currentTimeMillis()
+        if (left > 0 && duoChatActive) Thread.sleep(left)
     }
 
     // --- Jeux à marqueurs (contenu : MarkerGames.kt) ---
@@ -680,7 +825,7 @@ class MainActivity : BuddyActivity() {
         speakSync(text)
     }
 
-    private fun listenOnce(): String? {
+    private fun listenOnce(maxMs: Long = 15000): String? {
         if (!isListening.compareAndSet(false, true)) return null
         var result: String? = null
         var error: String? = null
@@ -701,7 +846,8 @@ class MainActivity : BuddyActivity() {
                     done = true
                 }
             })
-            val timeout = startedAt + 15000
+            listenStoppedOnPurpose = false
+            val timeout = startedAt + maxMs.coerceIn(2000, 15000)
             var runningChecked = false
             while (!done && System.currentTimeMillis() < timeout) {
                 Thread.sleep(100)
@@ -788,6 +934,8 @@ class MainActivity : BuddyActivity() {
             // Échec immédiat, ou requête ignorée par BuddyOS (tâche jamais démarrée) : l'écoute est
             // cassée. Un silence normal se termine par une erreur au bout de quelques secondes, ou
             // par NO_REPLY_ERROR au bout de 15 s : ce n'est pas un échec.
+            // Écoute coupée exprès (Reachy parle, requête duo) : ni échec ni silence, on n'en tient pas compte.
+            listenStoppedOnPurpose -> {}
             error != null && (durationMs < LISTEN_FAST_FAIL_MS || error == IGNORED_ERROR) -> {
                 listenFastFails++
                 Log.w(TAG, "Écoute : échec n°$listenFastFails ($error)")
@@ -817,6 +965,31 @@ class MainActivity : BuddyActivity() {
 
     private var pausedSince = 0L
     private var lastBackgroundRelaunchAt = 0L
+
+    // --- Chien de garde de la boucle de conversation ---
+    //
+    // Symptôme signalé : « Buddy ne répond plus au bout de 5 à 10 min », sans rien dans les logs.
+    // Si la boucle reste bloquée quelque part (appel SDK ou réseau qui ne revient jamais), plus
+    // rien n'est écouté. Aucune étape normale ne dure 2 min (écoute 15 s max, IA ~1 min au pire,
+    // phrase ~30 s) : au-delà, on logge où elle est bloquée (pile du fil) et on relance l'app.
+
+    @Volatile private var loopTickAt = System.currentTimeMillis()
+    @Volatile private var loopThread: Thread? = null
+
+    private fun loopWatchdog() {
+        var lastRelaunchAt = 0L
+        while (current === this) {
+            try { Thread.sleep(10_000) } catch (e: InterruptedException) { return }
+            val now = System.currentTimeMillis()
+            if (isPaused || now - loopTickAt < LOOP_STUCK_MS) continue
+            val stack = loopThread?.stackTrace?.joinToString("\n    at ") ?: "?"
+            Log.e(TAG, "Boucle de conversation bloquée depuis ${(now - loopTickAt) / 1000} s, ici :\n    at $stack")
+            if (now - lastRelaunchAt > SELF_RELAUNCH_MIN_MS) {
+                lastRelaunchAt = now
+                selfRelaunch("boucle de conversation bloquée")
+            }
+        }
+    }
 
     /** Se fait relancer par le Companion BuddyOS (même chemin que `./buddy restart` : rend le focus). */
     private fun selfRelaunch(reason: String) {
@@ -913,6 +1086,10 @@ class MainActivity : BuddyActivity() {
     class DuoRequest(
         val kind: String, val text: String, val holdAfterMs: Long,
         val async: Boolean = false, val speakAt: Long = 0L,
+        /** Envoyée pendant une discussion Buddy–Reachy (« discute avec Reachy »). */
+        val chat: Boolean = false,
+        /** "last" / "more" : Buddy avait posé une question ou une devinette, il valide la réponse de Reachy. */
+        val validate: String = "",
     ) {
         val result = JSONObject()
         val done = CountDownLatch(1)
@@ -926,6 +1103,7 @@ class MainActivity : BuddyActivity() {
         private const val LISTEN_REINIT_AFTER = 5        // échecs immédiats d'affilée avant réinitialisation
         private const val LISTEN_RELAUNCH_AFTER = 15     // ... avant relance de l'app par le Companion
         private const val SELF_RELAUNCH_MIN_MS = 180_000L
+        private const val LOOP_STUCK_MS = 120_000L        // boucle de conversation immobile depuis 2 min : bloquée
         private const val STT_WARMUP_MS = 1_000L          // nouvelle tâche STT : temps de connexion à Google
         private const val NO_REPLY_ERROR = "aucune réponse en 15 s" // silence prolongé : normal
         private const val IGNORED_ERROR = "requête ignorée (tâche non démarrée)"
@@ -945,6 +1123,53 @@ class MainActivity : BuddyActivity() {
 
         /** L'orchestrateur duo tourne : sans lui, Buddy ne passe jamais la parole (personne ne répondrait). */
         fun duoAlive(): Boolean = System.currentTimeMillis() - duoLastSeen < DUO_ALIVE_MS
+
+        /** Discussion Buddy–Reachy en cours (« discute avec Reachy » … « stop », question, 5 min). */
+        @Volatile var duoChatActive = false
+        @Volatile private var duoChatStartedAt = 0L
+        private const val DUO_CHAT_MAX_MS = 5 * 60_000L
+
+        /** Dernières répliques de Reachy : le micro de Buddy les entend, il ne faut pas y répondre. */
+        private val recentReachyLines = java.util.concurrent.ConcurrentLinkedDeque<String>()
+
+        fun rememberReachyLine(text: String) {
+            recentReachyLines.addFirst(normalizeCommand(text))
+            while (recentReachyLines.size > 4) recentReachyLines.pollLast()
+        }
+
+        /** Ce que Buddy vient d'entendre reprend en bonne partie une réplique récente de Reachy. */
+        fun soundsLikeReachy(heard: String): Boolean {
+            val words = normalizeCommand(heard).split(" ").filter { it.length > 2 }.toSet()
+            if (words.isEmpty()) return true
+            return recentReachyLines.any { line ->
+                val lineWords = line.split(" ").toSet()
+                words.count { it in lineWords }.toFloat() / words.size >= 0.5f
+            }
+        }
+
+        enum class ChatCommand { START, STOP }
+
+        private val CHAT_VERB = "(discut|parl|bavard|caus|papot|convers)\\w*"
+        private val CHAT_START = Regex(
+            "$CHAT_VERB( un peu| ensemble)?\\s+((avec|a)\\s+)?reachy|$CHAT_VERB\\s+(ensemble|tous les deux|entre vous)",
+        )
+        /** Phrase courte qui commence par un ordre d'arrêt (Reachy, lui, fait des phrases longues). */
+        private val CHAT_STOP = Regex(
+            "^((buddy|reachy|les gars|les robots|ok|bon|allez|eh)\\s+)*(stop|stoppe|arrete|arretez|ca suffit|taisez vous|tais toi|silence|chut|fin de la discussion)\\b" +
+                "|arretez de (discuter|parler|papoter|bavarder)",
+        )
+
+        private fun normalizeCommand(s: String) = java.text.Normalizer.normalize(s.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "").replace(Regex("[^a-z ]"), " ").replace(Regex("\\s+"), " ").trim()
+
+        fun chatCommand(heard: String): ChatCommand? {
+            val t = normalizeCommand(heard)
+            return when {
+                duoChatActive && t.split(" ").size <= 6 && CHAT_STOP.containsMatchIn(t) -> ChatCommand.STOP
+                !duoChatActive && CHAT_START.containsMatchIn(t) -> ChatCommand.START
+                else -> null
+            }
+        }
 
         private val REACHY_TAG = Regex("\\[\\s*REACHY\\s*]", RegexOption.IGNORE_CASE)
 
@@ -970,7 +1195,8 @@ class MainActivity : BuddyActivity() {
                     // ms = -1 : simple battement de l'orchestrateur, ne touche pas à l'écoute.
                     if (body.optLong("ms", 0L) >= 0) {
                         duoHoldUntil = System.currentTimeMillis() + ms
-                        if (ms > 0) activity.stopListening()
+                        // En discussion Buddy–Reachy, Buddy continue d'écouter (pour « stop »).
+                        if (ms > 0 && !duoChatActive) activity.stopListening()
                     }
                     return JSONObject().put("ok", true).put("hold_ms", ms)
                 }
@@ -978,8 +1204,18 @@ class MainActivity : BuddyActivity() {
                     val text = body.optString("text").trim()
                     require(text.isNotEmpty()) { "champ \"text\" vide" }
                     val speakAfter = body.optLong("speak_after_ms", 0L).coerceIn(0L, DUO_MAX_HOLD_MS)
+                    val chat = body.optBoolean("chat", false)
+                    if (chat && kind == "cue" && !duoChatActive) {
+                        // Ouverture de discussion : déjà lancée par « discute avec Reachy » en principe.
+                        duoChatActive = true; duoChatStartedAt = System.currentTimeMillis()
+                    }
+                    if (chat && kind == "ask") {
+                        // Discussion terminée entre-temps (stop, question, 5 min) : on ne répond plus.
+                        if (!duoChatActive) return JSONObject().put("response", "").put("chat", "stop")
+                        rememberReachyLine(text)
+                    }
                     val req = DuoRequest(kind, text, holdAfter, body.optBoolean("async", false),
-                        System.currentTimeMillis() + speakAfter)
+                        System.currentTimeMillis() + speakAfter, chat, body.optString("validate", ""))
                     duoQueue.put(req)
                     if (kind == "note") return JSONObject().put("ok", true)
                     activity.stopListening() // libère la boucle si elle attend un visiteur
@@ -1075,6 +1311,7 @@ class MainActivity : BuddyActivity() {
             "Bac+3" to "bac plus 3",
             "Bac+5" to "bac plus 5",
             "Reachy" to "Ritchi", // sinon lu « Réachi »
+            "Hugging Face" to "Hugging Faice", // sinon « Face » lu à la française (« fasse »)
         )
 
         private val PRONUNCIATION_RULES = PRONUNCIATIONS.entries
@@ -1088,7 +1325,7 @@ class MainActivity : BuddyActivity() {
          * Ritchie, Richie, Rishi… On remet le bon nom avant le LLM et l'écran de diffusion.
          */
         private val REACHY_MISHEARD = Regex(
-            "(?<![\\p{L}\\d])(r[ie]e?a?t?ch(?:ie|y|i|ee)|rishi|ricci|reechy)(?![\\p{L}\\d])",
+            "(?<![\\p{L}\\d])(r[ie]e?a?t?ch(?:ie|y|i|ee)|rishi|ricci|reechy|clichy|klichy|ritchy|richy|reachi|richie)(?![\\p{L}\\d])",
             RegexOption.IGNORE_CASE,
         )
 

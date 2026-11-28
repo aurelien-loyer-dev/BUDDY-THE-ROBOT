@@ -696,9 +696,12 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
 
     /** Si l'IA a mis une balise [ACTION] dans sa réponse : l'action, et le texte sans la balise. */
     fun extractTag(response: String): Pair<Action?, String> {
-        val m = Regex("""\[\s*([A-Z_]+)\s*]""").find(response) ?: return null to response
-        val action = Action.values().firstOrNull { it.name == m.groupValues[1] }
-        return action to response.removeRange(m.range).trim()
+        // Insensible à la casse : l'IA écrit parfois « [Tour] » ; sinon Buddy disait la balise à voix haute.
+        val tag = Regex("""\[\s*([A-Za-z_]+)\s*]""")
+        val m = tag.find(response) ?: return null to response
+        val action = Action.values().firstOrNull { it.name == m.groupValues[1].uppercase() }
+        // Toutes les balises sont retirées du texte dit, même inconnues ou en double.
+        return action to tag.replace(response, "").replace(Regex("\\s+"), " ").trim()
     }
 
     /** Une figure : on suspend ce qui tourne, on l'exécute, puis on reprend. */

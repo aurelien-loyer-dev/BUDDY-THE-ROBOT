@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { useBuddyState, type BuddyState } from './useBuddyState'
+import { useBuddyState, type BuddyState, type Speaker } from './useBuddyState'
 import { GameView } from './GameView'
+import { DuoView } from './DuoView'
 
 const STATUS: Record<BuddyState, string> = {
   idle: 'En veille',
@@ -49,16 +50,22 @@ function useFitText(text: string | null) {
 const GREETING = 'Approche-toi et pose-moi une question sur Epitech, les études d’informatique ou les métiers de la tech !'
 
 export default function Page() {
-  const { update, history, marker, connected } = useBuddyState()
+  const { update, history, marker, connected, turns, duo, chatting } = useBuddyState()
   const { state } = update
   const thinking = state === 'thinking'
   const [latest, ...older] = history
 
-  // Réflexion : la nouvelle question. Parole : ce que Buddy dit en ce moment (réponse,
-  // annonce de jeu…). Sinon : le dernier échange reste affiché.
+  // Réflexion : la nouvelle question. Parole : ce que Buddy (ou Reachy) dit en ce moment
+  // (réponse, annonce de jeu…). Sinon : le dernier échange reste affiché.
   const live = state === 'speaking' && !!update.response
   const heard = thinking || live ? update.heard : latest?.heard
   const response = thinking ? null : live ? update.response : (latest?.response ?? GREETING)
+  // Duo : qui parle en ce moment (titre, statut, couleur), qui a dit la réplique affichée,
+  // et d'où vient ce que Buddy a entendu (visiteur ou Reachy).
+  const speaker: Speaker = live && update.speaker === 'reachy' ? 'reachy' : 'buddy'
+  const responseBy: Speaker = thinking ? 'buddy' : live ? speaker : (latest?.speaker ?? 'buddy')
+  const heardFrom = thinking || live ? (update.heardFrom === 'reachy' ? 'reachy' : null) : (latest?.heardFrom ?? null)
+  const status = speaker === 'reachy' ? 'Reachy parle' : STATUS[state]
   // Pendant la réflexion, le dernier échange quitte la scène : il passe dans l'historique.
   const past = thinking ? history.slice(0, 4) : older.slice(0, 4)
   const responseRef = useFitText(response)
@@ -70,7 +77,7 @@ export default function Page() {
   }, [])
 
   return (
-    <div className="screen" data-state={state}>
+    <div className="screen" data-state={state} data-speaker={speaker} data-duo={duo ? 'on' : undefined}>
       <div className="pixels" aria-hidden>
         <i /><i /><i /><i />
       </div>
@@ -83,31 +90,40 @@ export default function Page() {
         <span className={`live ${connected ? 'on' : ''}`}>{connected ? 'En direct' : 'Connexion…'}</span>
       </header>
 
+      {duo && !update.game ? (
+        <main className="stage duo-stage">
+          <DuoView update={update} turns={turns} chatting={chatting} />
+        </main>
+      ) : (
       <main className="stage">
         {update.game ? (
           <GameView game={update.game} waiting={state === 'playing'} speech={update.response} />
         ) : (
         <section className="current" aria-live="polite">
-          <h1 className="title">
-            Buddy<span className="cursor">_</span>
+          <h1 className="title" key={speaker}>
+            {speaker === 'reachy' ? 'Reachy' : 'Buddy'}<span className="cursor">_</span>
           </h1>
 
           <div className="status-row">
             <div className="status">
               <span className="meter" aria-hidden><b /><b /><b /></span>
-              &lt;{STATUS[state]}/&gt;
+              &lt;{status}/&gt;
             </div>
             {marker !== null && <div className="marker">Marqueur n°{marker}_</div>}
           </div>
 
           {heard && (
-            <p className="heard" key={`h-${heard}`}>
-              <span className="tag">Question</span>«&nbsp;{nb(heard)}&nbsp;»
+            <p className={`heard ${heardFrom === 'reachy' ? 'from-reachy' : ''}`} key={`h-${heard}`}>
+              <span className="tag">{heardFrom === 'reachy' ? 'Reachy' : 'Question'}</span>«&nbsp;{nb(heard)}&nbsp;»
             </p>
           )}
 
           {response ? (
-            <p className="response" key={live ? update.timestamp : (latest?.id ?? 'greeting')} ref={responseRef}>{nb(response)}</p>
+            <p className="response" key={live ? update.timestamp : (latest?.id ?? 'greeting')} ref={responseRef}>
+              {/* Dernière réplique de Reachy restée affichée sous le titre « Buddy » : on dit qui l'a dite. */}
+              {responseBy === 'reachy' && speaker !== 'reachy' && <span className="tag reachy">Reachy</span>}
+              {nb(response)}
+            </p>
           ) : (
             <p className="response pending">
               <span className="dots" aria-label="Buddy réfléchit"><i /><i /><i /></span>
@@ -123,15 +139,25 @@ export default function Page() {
           ) : (
             <ol>
               {past.map((e) => (
-                <li key={e.id}>
-                  {e.heard && <p className="q">«&nbsp;{nb(e.heard)}&nbsp;»</p>}
-                  <p className="a">{nb(e.response)}</p>
+                <li key={e.id} data-speaker={e.speaker}>
+                  {e.heard && (
+                    <p className={`q ${e.heardFrom === 'reachy' ? 'from-reachy' : ''}`}>
+                      {e.heardFrom === 'reachy' && <span className="who">Reachy&nbsp;: </span>}«&nbsp;{nb(e.heard)}&nbsp;»
+                    </p>
+                  )}
+                  <p className="a">
+                    {(e.speaker === 'reachy' || e.heardFrom === 'reachy') && (
+                      <span className="who">{e.speaker === 'reachy' ? 'Reachy' : 'Buddy'}&nbsp;: </span>
+                    )}
+                    {nb(e.response)}
+                  </p>
                 </li>
               ))}
             </ol>
           )}
         </aside>
       </main>
+      )}
 
       <footer className="bottom">
         <p className="baseline" data-v={VARIANTS[variant]} aria-label="Tech Together Tomorrow">
@@ -143,7 +169,7 @@ export default function Page() {
           </span>
           <span className="brace close" aria-hidden>{'}'}</span>
         </p>
-        <p className="cta">Parle à Buddy, ou montre-lui une carte JOUER_</p>
+        <p className="cta">{chatting ? 'Dis « stop » à Buddy pour arrêter la discussion_' : duo ? 'Parle à Buddy et Reachy_' : 'Parle à Buddy, ou montre-lui une carte JOUER_'}</p>
       </footer>
     </div>
   )
