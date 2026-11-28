@@ -26,6 +26,15 @@ class StateServer(private val context: Context, port: Int) : NanoWSD(port) {
         put("event", EventConfig.SCREEN_LABEL)
     }
 
+    /**
+     * Renvoie le dernier état en y changeant un champ (ex. "relation") : l'écran se met à jour
+     * aussitôt, sans attendre le prochain changement d'état de Buddy. Même timestamp : l'écran
+     * ne l'ajoute pas une deuxième fois à l'historique.
+     */
+    fun rebroadcastWith(key: String, value: Any) {
+        broadcast(JSONObject(lastState.toString()).put(key, value))
+    }
+
     fun broadcast(update: JSONObject) {
         lastState = update
         val text = update.toString()

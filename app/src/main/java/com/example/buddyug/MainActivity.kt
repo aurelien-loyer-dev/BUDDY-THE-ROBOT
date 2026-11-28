@@ -1208,6 +1208,8 @@ class MainActivity : BuddyActivity() {
                         for (k in listOf("complicite", "estime", "confiance")) put(k, body.optInt(k, 0).coerceIn(0, 100))
                     }
                     Log.i(TAG, "Relation avec Reachy : $duoRelation")
+                    // L'écran met la jauge à jour tout de suite (pas au prochain état de Buddy).
+                    duoRelation?.let { sharedServer?.rebroadcastWith("relation", it) }
                     return JSONObject().put("ok", true)
                 }
                 "hold" -> {
@@ -1345,7 +1347,7 @@ class MainActivity : BuddyActivity() {
          * Ritchie, Richie, Rishi… On remet le bon nom avant le LLM et l'écran de diffusion.
          */
         private val REACHY_MISHEARD = Regex(
-            "(?<![\\p{L}\\d])(r[ie]e?a?t?ch(?:ie|y|i|ee)|rishi|ricci|reechy|clichy|klichy|ritchy|richy|reachi|richie)(?![\\p{L}\\d])",
+            "(?<![\\p{L}\\d])(r[ie]e?a?t?ch(?:ie|y|i|ee)|rishi|ricci|reechy|clichy|klichy|ritchy|richy|reachi|richie|avicii|avici|ricchi|riky|ritchi)(?![\\p{L}\\d])",
             RegexOption.IGNORE_CASE,
         )
 
