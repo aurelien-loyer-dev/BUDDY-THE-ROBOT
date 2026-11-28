@@ -413,7 +413,7 @@ class MainActivity : BuddyActivity() {
                 if (duoChatActive && System.currentTimeMillis() - duoChatStartedAt > DUO_CHAT_MAX_MS) {
                     endDuoChat("5 min écoulées")
                     val reply = "Bon, on a assez papoté ! Place aux visiteurs : posez-nous vos questions."
-                    broadcastState("speaking", response = reply)
+                    broadcastState("speaking", response = reply, speaker = "buddy")
                     speakSync(reply)
                     continue
                 }
@@ -516,7 +516,7 @@ class MainActivity : BuddyActivity() {
         try {
             when (req.kind) {
                 "say" -> {
-                    broadcastState("speaking", response = req.text)
+                    broadcastState("speaking", response = req.text, speaker = "buddy")
                     speakSync(req.text)
                     req.result.put("response", req.text)
                 }
@@ -580,7 +580,7 @@ class MainActivity : BuddyActivity() {
                     }
                     if (response.isNotBlank()) {
                         if (req.kind == "ask") broadcastState("speaking", heard = req.text, heardFrom = "reachy", response = response)
-                        else broadcastState("speaking", response = response)
+                        else broadcastState("speaking", response = response, speaker = "buddy")
                         speakSync(response)
                     }
                     // Signal de fin de réplique (champ "turn") : Reachy peut enchaîner aussitôt.
@@ -627,7 +627,7 @@ class MainActivity : BuddyActivity() {
     private fun startDuoChat() {
         if (!duoAlive()) {
             val reply = "Reachy n'est pas connecté pour l'instant, je ne peux pas discuter avec lui."
-            broadcastState("speaking", response = reply)
+            broadcastState("speaking", response = reply, speaker = "buddy")
             speakSync(reply)
             return
         }
@@ -641,7 +641,7 @@ class MainActivity : BuddyActivity() {
     private fun stopDuoChat() {
         endDuoChat("« stop »")
         val reply = "D'accord, on arrête de papoter ! Je vous écoute."
-        broadcastState("speaking", response = reply)
+        broadcastState("speaking", response = reply, speaker = "buddy")
         speakSync(reply)
     }
 

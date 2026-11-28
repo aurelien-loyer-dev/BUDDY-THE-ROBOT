@@ -140,7 +140,7 @@ export default function Page() {
                     </p>
                   )}
                   <p className="a">
-                    {(e.speaker === 'reachy' || e.heardFrom === 'reachy') && (
+                    {(e.speaker === 'reachy' || e.heardFrom === 'reachy' || !e.heard) && (
                       <span className="who">{e.speaker === 'reachy' ? 'Reachy' : 'Buddy'}&nbsp;: </span>
                     )}
                     {nb(e.response)}

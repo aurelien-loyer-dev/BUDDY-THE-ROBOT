@@ -30,7 +30,7 @@ export interface BuddyUpdate {
   timestamp: number
   /** Nom de l'événement affiché en haut (EventConfig.SCREEN_LABEL du flavor). */
   event?: string
-  /** Duo : 'reachy' = c'est Reachy qui dit `response` (sinon Buddy). */
+  /** Duo : qui dit `response` ('reachy', ou 'buddy' pour ses répliques du duo) ; absent = Buddy. */
   speaker?: Speaker
   /** Duo : 'reachy' = `heard` vient de Reachy, pas d'un visiteur. */
   heardFrom?: Speaker
@@ -51,6 +51,9 @@ export interface Exchange {
 
 const INITIAL: BuddyUpdate = { state: 'idle', heard: null, response: null, marker: null, game: null, timestamp: 0 }
 const RECONNECT_DELAY_MS = 2000
+const CONNECT_TIMEOUT_MS = 5000
+/** Buddy diffuse son état au moins toutes les ~15 s (écoute) : 45 s sans rien = connexion morte. */
+const SILENCE_TIMEOUT_MS = 45_000
 const HISTORY_SIZE = 6
 const MARKER_VISIBLE_MS = 6000
 
@@ -69,21 +72,38 @@ export function useBuddyState() {
 
   useEffect(() => {
     const host = process.env.NEXT_PUBLIC_WS_HOST || window.location.hostname
-    const url = `ws://${host}:8080/ws`
+    // Port configurable pour tester l'écran avec un faux Buddy (NEXT_PUBLIC_WS_PORT) ; sur Buddy : 8080.
+    const port = process.env.NEXT_PUBLIC_WS_PORT || '8080'
+    const url = `ws://${host}:${port}/ws`
     let socket: WebSocket | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let cancelled = false
 
+    // Connexion qui n'aboutit pas (Buddy qui redémarre) ou qui ne reçoit plus rien (WiFi coupé
+    // sans prévenir) : on la ferme, onclose relance. Sans ça, l'écran restait bloqué sur
+    // « Connexion… » ou figé sur la dernière réplique.
+    let watchdog: ReturnType<typeof setInterval> | undefined
+    let openedAt = 0
+    let lastMessageAt = 0
+
     const connect = () => {
       if (cancelled) return
-      socket = new WebSocket(url)
-      socket.onopen = () => setConnected(true)
-      socket.onerror = () => socket?.close()
-      socket.onclose = () => {
+      const ws = new WebSocket(url)
+      socket = ws
+      openedAt = Date.now()
+      lastMessageAt = 0
+      ws.onopen = () => {
+        lastMessageAt = Date.now()
+        setConnected(true)
+      }
+      ws.onerror = () => ws.close()
+      ws.onclose = () => {
+        if (socket !== ws) return // ancienne connexion déjà remplacée
         setConnected(false)
         if (!cancelled) reconnectTimer = setTimeout(connect, RECONNECT_DELAY_MS)
       }
-      socket.onmessage = (event) => {
+      ws.onmessage = (event) => {
+        lastMessageAt = Date.now()
         let next: BuddyUpdate
         try {
           next = JSON.parse(event.data)
@@ -94,13 +114,14 @@ export function useBuddyState() {
         if (next.marker !== null) setMarker(next.marker)
         const response = next.response?.trim()
         next.game ??= null // l'état initial du serveur n'a pas ce champ
-        // Historique = vrais échanges seulement (pas les répliques de jeu ni les annonces) :
-        // une question suivie de la réponse de Buddy, ou une réplique de Reachy.
+        // Historique = vrais échanges seulement (pas l'accueil, ni les jeux, ni les annonces) :
+        // une question suivie de la réponse de Buddy, ou une réplique marquée d'un interlocuteur
+        // ("speaker" : répliques de Reachy, et celles de Buddy dans le duo, ex. ouverture de sketch).
         const speaker: Speaker = next.speaker === 'reachy' ? 'reachy' : 'buddy'
         const heardFrom: Speaker | null = next.heardFrom === 'reachy' ? 'reachy' : null
         if (next.chat === 'start') setChatting(true)
         if (next.chat === 'stop') setChatting(false)
-        if (next.state === 'speaking' && response && (next.heard || speaker === 'reachy') && !next.game) {
+        if (next.state === 'speaking' && response && (next.heard || next.speaker) && !next.game) {
           const entry: Exchange = { id: next.timestamp, heard: next.heard, response, speaker, heardFrom }
           setHistory((h) => {
             // Dédoublonné par timestamp : le serveur renvoie le dernier état à chaque reconnexion.
@@ -117,10 +138,20 @@ export function useBuddyState() {
       }
     }
 
+    watchdog = setInterval(() => {
+      const ws = socket
+      if (!ws) return
+      const now = Date.now()
+      const stuckConnecting = ws.readyState === WebSocket.CONNECTING && now - openedAt > CONNECT_TIMEOUT_MS
+      const silent = ws.readyState === WebSocket.OPEN && now - lastMessageAt > SILENCE_TIMEOUT_MS
+      if (stuckConnecting || silent) ws.close()
+    }, 1000)
+
     connect()
     return () => {
       cancelled = true
       clearTimeout(reconnectTimer)
+      clearInterval(watchdog)
       socket?.close()
     }
   }, [])
