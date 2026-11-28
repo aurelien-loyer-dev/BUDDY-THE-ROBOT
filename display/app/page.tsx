@@ -3,7 +3,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useBuddyState, type BuddyState, type Speaker } from './useBuddyState'
 import { GameView } from './GameView'
-import { DuoView } from './DuoView'
 
 const STATUS: Record<BuddyState, string> = {
   idle: 'En veille',
@@ -50,7 +49,7 @@ function useFitText(text: string | null) {
 const GREETING = 'Approche-toi et pose-moi une question sur Epitech, les études d’informatique ou les métiers de la tech !'
 
 export default function Page() {
-  const { update, history, marker, connected, turns, duo, chatting } = useBuddyState()
+  const { update, history, marker, connected, chatting } = useBuddyState()
   const { state } = update
   const thinking = state === 'thinking'
   const [latest, ...older] = history
@@ -77,7 +76,7 @@ export default function Page() {
   }, [])
 
   return (
-    <div className="screen" data-state={state} data-speaker={speaker} data-duo={duo ? 'on' : undefined}>
+    <div className="screen" data-state={state} data-speaker={speaker}>
       <div className="pixels" aria-hidden>
         <i /><i /><i /><i />
       </div>
@@ -90,11 +89,6 @@ export default function Page() {
         <span className={`live ${connected ? 'on' : ''}`}>{connected ? 'En direct' : 'Connexion…'}</span>
       </header>
 
-      {duo && !update.game ? (
-        <main className="stage duo-stage">
-          <DuoView update={update} turns={turns} chatting={chatting} />
-        </main>
-      ) : (
       <main className="stage">
         {update.game ? (
           <GameView game={update.game} waiting={state === 'playing'} speech={update.response} />
@@ -157,7 +151,6 @@ export default function Page() {
           )}
         </aside>
       </main>
-      )}
 
       <footer className="bottom">
         <p className="baseline" data-v={VARIANTS[variant]} aria-label="Tech Together Tomorrow">
@@ -169,7 +162,7 @@ export default function Page() {
           </span>
           <span className="brace close" aria-hidden>{'}'}</span>
         </p>
-        <p className="cta">{chatting ? 'Dis « stop » à Buddy pour arrêter la discussion_' : duo ? 'Parle à Buddy et Reachy_' : 'Parle à Buddy, ou montre-lui une carte JOUER_'}</p>
+        <p className="cta">{chatting ? 'Dis « stop » à Buddy pour arrêter la discussion_' : 'Parle à Buddy, ou montre-lui une carte JOUER_'}</p>
       </footer>
     </div>
   )

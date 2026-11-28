@@ -40,12 +40,6 @@ export interface BuddyUpdate {
 
 export type Speaker = 'buddy' | 'reachy'
 
-/** Une réplique du fil de conversation du duo (vue DuoView). */
-export interface Turn {
-  id: string
-  who: Speaker | 'visitor'
-  text: string
-}
 
 export interface Exchange {
   id: number
@@ -59,16 +53,6 @@ const INITIAL: BuddyUpdate = { state: 'idle', heard: null, response: null, marke
 const RECONNECT_DELAY_MS = 2000
 const HISTORY_SIZE = 6
 const MARKER_VISIBLE_MS = 6000
-const TURNS_SIZE = 10
-/** Vue duo affichée tant que Reachy a parlé il y a moins de ça (ou pendant « discute avec Reachy »). */
-const DUO_VIEW_MS = 60_000
-
-/** Ajoute une réplique au fil, sauf si c'est la même que la précédente (même auteur, même texte). */
-function pushTurn(turns: Turn[], turn: Turn): Turn[] {
-  const last = turns[turns.length - 1]
-  if (last && last.who === turn.who && last.text === turn.text) return turns
-  return [...turns, turn].slice(-TURNS_SIZE)
-}
 
 /**
  * Se connecte au StateServer embarqué dans l'app Buddy, garde l'historique
@@ -80,17 +64,8 @@ export function useBuddyState() {
   const [history, setHistory] = useState<Exchange[]>([])
   const [marker, setMarker] = useState<number | null>(null)
   const [connected, setConnected] = useState(false)
-  // Duo : fil de la conversation Buddy / Reachy / visiteurs, discussion sans fin en cours,
-  // et dernière réplique de Reachy (la vue duo reste affichée un moment après).
-  const [turns, setTurns] = useState<Turn[]>([])
+  // Duo : discussion Buddy–Reachy en cours (« discute avec Reachy »), pour le bandeau du bas.
   const [chatting, setChatting] = useState(false)
-  const [lastReachyAt, setLastReachyAt] = useState(0)
-  const [now, setNow] = useState(() => Date.now())
-
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(t)
-  }, [])
 
   useEffect(() => {
     const host = process.env.NEXT_PUBLIC_WS_HOST || window.location.hostname
@@ -125,19 +100,6 @@ export function useBuddyState() {
         const heardFrom: Speaker | null = next.heardFrom === 'reachy' ? 'reachy' : null
         if (next.chat === 'start') setChatting(true)
         if (next.chat === 'stop') setChatting(false)
-        if (speaker === 'reachy' || heardFrom === 'reachy') setLastReachyAt(Date.now())
-        // Fil du duo : chaque réplique dite, avec son auteur (visiteur, Buddy ou Reachy).
-        if (next.state === 'speaking' && response && !next.game) {
-          const id = String(next.timestamp)
-          const heard = next.heard?.trim()
-          setTurns((t) => {
-            if (t.some((x) => x.id.startsWith(id))) return t // déjà reçu (reconnexion)
-            if (speaker === 'reachy') return pushTurn(t, { id, who: 'reachy', text: response })
-            let out = t
-            if (heard) out = pushTurn(out, { id: `${id}-h`, who: heardFrom === 'reachy' ? 'reachy' : 'visitor', text: heard })
-            return pushTurn(out, { id, who: 'buddy', text: response })
-          })
-        }
         if (next.state === 'speaking' && response && (next.heard || speaker === 'reachy') && !next.game) {
           const entry: Exchange = { id: next.timestamp, heard: next.heard, response, speaker, heardFrom }
           setHistory((h) => {
@@ -170,6 +132,5 @@ export function useBuddyState() {
     return () => clearTimeout(t)
   }, [marker, update.timestamp])
 
-  const duo = chatting || (lastReachyAt > 0 && now - lastReachyAt < DUO_VIEW_MS)
-  return { update, history, marker, connected, turns, duo, chatting }
+  return { update, history, marker, connected, chatting }
 }
