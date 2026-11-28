@@ -54,6 +54,8 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
     @Volatile private var paused = false
     /** « Stop » à la voix : pause courte, puis la balade reprend toute seule (0 = pas de reprise). */
     @Volatile private var resumeBaladeAt = 0L
+    /** Mode à retrouver à la fin d'une discussion : il ne repart jamais en balade s'il suivait ou était arrêté. */
+    @Volatile private var discussionReturn = Mode.BALADE
 
     /** Balade ou suivi qui peut rouler maintenant. */
     private fun canRoll() = !paused && !busyWithFigure && (mode == Mode.BALADE || mode == Mode.SUIVI)
@@ -66,10 +68,30 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
             override fun onFailed(p0: String?) { Log.e(TAG, "startCamera (balade) : $p0") }
         })
         Thread({ straightenHead() }, "wander-head").start()
-        Thread({ headTouchLoop() }, "wander-touch").start()
-        Thread({ motorLoop() }, "wander").start()
-        Thread({ watchdogLoop() }, "wander-watchdog").start()
-        Thread({ followVisionLoop() }, "wander-vision").start()
+        Thread({ guarded("toucher") { headTouchLoop() } }, "wander-touch").start()
+        Thread({ guarded("moteurs") { motorLoop() } }, "wander").start()
+        Thread({ guarded("chien de garde") { watchdogLoop() } }, "wander-watchdog").start()
+        Thread({ guarded("vision") { followVisionLoop() } }, "wander-vision").start()
+    }
+
+    /**
+     * Fait tourner une boucle et la relance si elle plante : sans ça, une exception isolée
+     * (SDK déconnecté, capteur en erreur…) tuait le fil sans bruit et Buddy ne réagissait
+     * plus (plus de chien de garde, plus de suivi…), ou faisait planter toute l'app.
+     */
+    private fun guarded(name: String, loop: () -> Unit) {
+        while (running) {
+            try {
+                loop()
+                return
+            } catch (e: InterruptedException) {
+                return
+            } catch (e: Throwable) {
+                Log.e(TAG, "Boucle « $name » plantée : relancée", e)
+                try { emergencyStop() } catch (x: Throwable) {}
+                try { Thread.sleep(500) } catch (x: InterruptedException) { return }
+            }
+        }
     }
 
     fun stop() {
@@ -107,6 +129,7 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
     private fun setMode(m: Mode) {
         synchronized(modeLock) {
             if (mode == m) return
+            if (m == Mode.DISCUSSION) discussionReturn = mode
             mode = m
         }
         Log.i(TAG, "Balade : mode $m")
@@ -195,7 +218,7 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
                     resumeBaladeAt = 0L
                     setMode(Mode.ARRET)
                 }
-                if (mode == Mode.DISCUSSION && now - lastHeardAt > TALK_HOLD_MS) setMode(Mode.BALADE)
+                if (mode == Mode.DISCUSSION && now - lastHeardAt > TALK_HOLD_MS) setMode(discussionReturn)
                 if (mode == Mode.ARRET && resumeBaladeAt in 1..now) {
                     resumeBaladeAt = 0L
                     if (batteryLow()) Log.w(TAG, "Batterie faible : la balade ne reprend pas")
@@ -630,8 +653,9 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
         Action.STOP -> {
             figureCancelled = true // même déjà à l'arrêt : une figure en cours s'interrompt
             setMode(Mode.ARRET)
-            resumeBaladeAt = System.currentTimeMillis() + VOICE_STOP_MS
-            "OK, je reste là une petite minute, puis je repars me promener."
+            // Arrêt définitif : il ne repart que si on lui dit « va te promener » (ou toucher de tête).
+            resumeBaladeAt = 0L
+            "OK, je reste là. Dis-moi « va te promener » quand tu veux que je reparte."
         }
         Action.BALADE -> if (batteryLow()) LOW_BATTERY_PHRASE else { setMode(Mode.BALADE); "C'est parti, je vais faire un tour !" }
         Action.AVANCE -> when {
@@ -648,6 +672,26 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
         // Il chante pendant qu'il danse : la phrase est dite pendant que la figure s'exécute.
         Action.DANSE -> { figure(a); DANCE_SONG }
         else -> { figure(a); listOf("Regarde ça !", "Et hop !", "C'est parti !", "Attention, spectacle !")[a.ordinal % 4] }
+    }
+
+    /**
+     * Action proposée par l'IA (balise dans sa réponse). Les changements de mode ne viennent que
+     * des commandes vocales explicites ([command]) : quand il suit quelqu'un, il le suit jusqu'à
+     * « stop » ; quand il est arrêté, il ne repart pas en balade de lui-même.
+     * Renvoie null si l'action est ignorée.
+     */
+    fun handleFromAi(a: Action): String? {
+        val settled = if (mode == Mode.DISCUSSION) discussionReturn else mode
+        val ignored = when (a) {
+            Action.BALADE -> settled == Mode.SUIVI || settled == Mode.ARRET
+            Action.STOP, Action.REGARDE_MOI -> settled == Mode.SUIVI
+            else -> false
+        }
+        if (ignored) {
+            Log.i(TAG, "Action de l'IA ignorée en mode $settled : $a")
+            return null
+        }
+        return handle(a)
     }
 
     /** Si l'IA a mis une balise [ACTION] dans sa réponse : l'action, et le texte sans la balise. */
@@ -1031,7 +1075,6 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
         private const val CLIFF_BACK_M = 0.2f
         private const val CLIFF_CLEAR_MS = 2_000L
         /** « Stop » à la voix : immobile pendant ce délai, puis la balade reprend. */
-        private const val VOICE_STOP_MS = 60_000L
         private const val STICKY_MM = 400
         private const val STICKY_HOLD_MS = 3_000L
         private const val MIN_VALID_MM = 100
@@ -1040,7 +1083,7 @@ class Wanderer(private val onModeChanged: (Mode) -> Unit = {}) {
         private const val MAX_VALID_MM = 4000
         /** Sans vraie mesure depuis ce délai, les capteurs sont considérés muets : pas d'avance. */
         private const val SENSORS_ALIVE_MS = 5_000L
-        private const val SENSOR_LOG_MS = 2_000L
+        private const val SENSOR_LOG_MS = 30_000L // toutes les 2 s, ce log écrasait tout le reste du logcat
         private const val WANDER_SPEED_MS = 0.2f
         private const val WANDER_MIN_M = 2f      // lignes droites de 2 à 5 m : il parcourt les couloirs
         private const val WANDER_MAX_M = 5f

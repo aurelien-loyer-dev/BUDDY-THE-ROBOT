@@ -75,9 +75,13 @@ class StateServer(private val context: Context, port: Int) : NanoWSD(port) {
             return json(NanoHTTPD.Response.Status.METHOD_NOT_ALLOWED, JSONObject().put("error", "POST attendu"))
         }
         return try {
-            val files = HashMap<String, String>()
-            session.parseBody(files)
-            val body = JSONObject(files["postData"] ?: "{}")
+            // On lit le corps nous-mêmes en UTF-8 : parseBody() de NanoHTTPD le décode en
+            // ISO-8859-1 quand le Content-Type n'a pas de charset, ce qui cassait les accents.
+            val length = session.headers["content-length"]?.toIntOrNull() ?: 0
+            val bytes = ByteArray(length)
+            java.io.DataInputStream(session.inputStream).readFully(bytes)
+            val raw = String(bytes, Charsets.UTF_8)
+            val body = JSONObject(raw.ifBlank { "{}" })
             val kind = session.uri.removePrefix("/api/duo/").trim('/')
             val result = MainActivity.submitDuo(kind, body)
             json(NanoHTTPD.Response.Status.OK, result)

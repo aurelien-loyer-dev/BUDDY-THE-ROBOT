@@ -5,6 +5,37 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Réseau WiFi de l'école : dev = « BorneHub », prod = « Connected » (IP différente sur chacun).
+#   ./buddy net          affiche le réseau actif
+#   ./buddy net dev|prod copie buddy.ip.<réseau> dans buddy.ip (lu aussi par le pont Reachy)
+if [ "${1:-}" = net ]; then
+  prop() { sed -n "s/^$1=//p" local.properties 2>/dev/null | tr -d '[:space:]'; }
+  current=$(prop 'buddy\.ip')
+  case "${2:-}" in
+    "")
+      for n in dev prod; do
+        ip=$(prop "buddy\\.ip\\.$n")
+        mark=" "; [ -n "$ip" ] && [ "$ip" = "$current" ] && mark="*"
+        echo "$mark $n : ${ip:-(non renseignée : buddy.ip.$n=<ip> dans local.properties)}"
+      done
+      echo "  actif : ${current:-(aucun)}"
+      ;;
+    dev|prod)
+      ip=$(prop "buddy\\.ip\\.$2")
+      [ -n "$ip" ] || { echo "Pas d'IP pour $2 : ajoute buddy.ip.$2=<ip> dans local.properties"; exit 1; }
+      if grep -q '^buddy\.ip=' local.properties; then
+        sed -i.bak "s/^buddy\.ip=.*/buddy.ip=$ip/" local.properties && rm -f local.properties.bak
+      else
+        echo "buddy.ip=$ip" >> local.properties
+      fi
+      echo "Réseau $2 ($([ "$2" = dev ] && echo BorneHub || echo Connected)) : buddy.ip=$ip"
+      adb connect "$ip:5555" 2>/dev/null | sed 's/^/  adb : /' || true
+      ;;
+    *) echo "Usage : ./buddy net [dev|prod]"; exit 1 ;;
+  esac
+  exit 0
+fi
+
 EVENT="${2:-${BUDDY_EVENT:-salon}}"
 case "$EVENT" in
   salon) PKG=com.example.buddyug; GRADLE_TASK=installSalonDebug ;;
@@ -107,6 +138,7 @@ Usage : ./buddy <commande> [salon|jpo|balade]   (défaut : salon, ou \$BUDDY_EVE
   logs     logs de l'app en direct (Ctrl+C pour quitter)
   status   robot connecté ? app lancée ? écran joignable ?
   screen   ouvre $URL
+  net      réseau WiFi : ./buddy net [dev|prod]  (dev = BorneHub, prod = Connected)
 EOF
     ;;
 esac

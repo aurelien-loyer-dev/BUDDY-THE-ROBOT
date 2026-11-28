@@ -15,7 +15,7 @@ Une seule base de code, deux apps installables côte à côte sur Buddy :
 - `EventConfig.kt` : contexte du prompt (où est Buddy), accueil vocal, phrases de repli, libellé en haut de l'écran de diffusion.
 - Tout le reste est commun (`app/src/main/`) : boucle Q&A, jeux, infos Epitech (`SystemPrompt.kt`), écran. Un correctif dans `main` profite aux deux.
 - Pour rendre un autre élément propre à un événement (ex. les jeux de `MarkerGames.kt`), déplacer le fichier de `main/` vers `salon/` **et** `jpo/` (une copie par flavor).
-- **Mode balade** (`Wanderer.kt`) : Buddy démarre **à l'arrêt**. Toucher le haut de la tête ou dire « va te promener » le lance ; « arrête-toi » ou un nouveau toucher l'arrête. Il roule au hasard, s'arrête à 1 m de tout obstacle (ToF + ultrasons) et fait demi-tour devant un vide. Quand on lui parle, il s'arrête, cherche la personne à la caméra et se tourne vers elle, puis reprend la balade après 20 s de silence. « Suis-moi » : il suit la personne détectée, toujours à 1 m minimum. Pas de jeux à cartes dans ce mode (la caméra sert à repérer les personnes). Réglages (vitesses, distance, sens de rotation) : `companion object` de `Wanderer.kt`.
+- **Mode balade** (`Wanderer.kt`) : Buddy démarre **à l'arrêt**. Toucher le haut de la tête ou dire « va te promener » le lance ; « arrête-toi » ou un nouveau toucher l'arrête. Il roule au hasard, s'arrête à 1 m de tout obstacle (ToF + ultrasons) et fait demi-tour devant un vide. Quand on lui parle, il s'arrête, cherche la personne à la caméra et se tourne vers elle, puis reprend ce qu'il faisait (balade, suivi ou arrêt) après 20 s de silence. « Suis-moi » : il suit la personne détectée, toujours à 1 m minimum, **sans limite de temps, jusqu'à « stop »** (s'il la perd, il la cherche). « Arrête-toi » / « stop » : **arrêt définitif**, il ne repart que sur « va te promener » ou un toucher de tête. Les changements de mode ne viennent que des commandes vocales : une balise `[BALADE]` ou `[STOP]` ajoutée par l'IA est ignorée pendant un suivi ou un arrêt (`Wanderer.handleFromAi`). Il répond aux questions dans tous les modes (balade, suivi, arrêt, discussion). Si BuddyOS le laisse en arrière-plan plus de 20 s (Launcher au premier plan, Buddy sourd), il se fait relancer par le Companion, au plus une fois par minute. Pas de jeux à cartes dans ce mode (la caméra sert à repérer les personnes). Réglages (vitesses, distance, sens de rotation) : `companion object` de `Wanderer.kt`.
 - Les apps utilisent toutes le port 8080 : une seule doit tourner à la fois. `./buddy restart` arrête les deux avant de lancer la bonne. Pense à choisir dans le Companion BuddyOS quelle app démarre automatiquement.
 
 ## Setup
@@ -60,6 +60,16 @@ Buddy reste immobile. `MainActivity` fait tourner un robot conversationnel :
 adb connect <ip_buddy>:5555
 adb devices
 ```
+
+À l'école, Buddy est sur le WiFi interne : **BorneHub** en dev, **Connected** en prod, avec une IP différente sur chacun. Renseigne `buddy.ip.dev` et `buddy.ip.prod` dans `local.properties`, puis bascule :
+
+```bash
+./buddy net        # affiche les deux IP et celle qui est active
+./buddy net dev    # BorneHub : copie buddy.ip.dev dans buddy.ip et se connecte
+./buddy net prod   # Connected
+```
+
+`buddy.ip` reste l'IP active : c'est elle que lisent `./buddy` et le pont Reachy (`buddy_bridge.py`, `duo.py`).
 
 ## Config app sur le robot (une fois par device, pour éviter que BuddyCore ne coupe l'app)
 
@@ -163,7 +173,19 @@ Côté Buddy :
   - `/api/duo/ask {"text", "hold_after_ms"?}` : Buddy répond à Reachy à voix haute et renvoie `{"response"}` ;
   - `/api/duo/say {"text"}` : Buddy dit ce texte tel quel ;
   - `/api/duo/note {"text"}` : ajoute à l'historique ce que Reachy a dit aux visiteurs ;
-  - `/api/duo/hold {"ms"}` : Buddy n'écoute pas pendant que Reachy parle (30 s max).
+  - `/api/duo/cue {"text"}` : consigne de mise en scène (Buddy ouvre un sketch avec Reachy) ;
+  - `/api/duo/hold {"ms"}` : Buddy n'écoute pas pendant que Reachy parle (30 s max, `-1` = battement de l'orchestrateur) ;
+- **Passage de parole** : chacun ne parle que quand l'autre lui donne la parole. Buddy répond toujours aux visiteurs, même sur Reachy. Il donne la parole à Reachy avec la balise `[REACHY]` en tête de réponse : il diffuse alors `"handoff": "reachy"` sur le WebSocket, et Reachy répond. Ça n'arrive que si l'orchestrateur tourne (battement reçu depuis moins de 30 s). Reachy rend la parole à Buddy avec `[BUDDY]` ; sinon l'échange s'arrête.
+- **Groq** : modèles essayés dans l'ordre `qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`. Un modèle passe au suivant s'il est saturé (429) ou si sa réponse est tronquée (`finish_reason: length` : le raisonnement de gpt-oss compte dans `max_tokens`, d'où 1500 tokens pour eux).
+- **Réponses courtes** : 1 ou 2 phrases d'après le prompt, et `shorten()` coupe après 2 phrases.
+
+## Écoute : surveillance et réparation
+
+Après une longue période sans parole, Buddy pouvait ne plus rien entendre, sans laisser aucune trace dans les logs. Désormais (`MainActivity.listenOnce` / `trackListening`) :
+- une écoute sans réponse au bout de 15 s est arrêtée, pour ne pas laisser la tâche de reconnaissance ouverte sur le micro ;
+- un échec immédiat de la reconnaissance (moins de 1,5 s, par exemple « Focus not owned ») est loggé ; un silence normal ne compte pas ;
+- au bout de 5 échecs immédiats d'affilée, la reconnaissance vocale est réinitialisée ; au bout de 15, l'app se fait relancer par le Companion, comme `./buddy restart`, ce qui rend le focus (au plus une fois toutes les 3 min) ;
+- un bilan est loggé toutes les 5 min : `adb logcat | grep "Écoute"`. Le log brut des capteurs passe de toutes les 2 s à toutes les 30 s : il écrasait le reste du logcat.
 
 ## Limitations connues
 
