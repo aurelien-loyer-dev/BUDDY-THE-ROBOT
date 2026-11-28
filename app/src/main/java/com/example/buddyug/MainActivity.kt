@@ -21,6 +21,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.random.Random
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -478,10 +479,13 @@ class MainActivity : BuddyActivity() {
                 // Reachy ne parle que si Buddy lui passe la parole (balise [REACHY] ci-dessous).
                 broadcastState("thinking", heard = heard)
                 setMoodSafe(FacialExpression.THINKING)
-                var response = askGroq(heard)
+                var response = askGroq(heard + clashHint(heard))
                 // Buddy peut appeler Reachy : balise [REACHY] en tête de réponse.
-                val (callReachy, withoutTag) = extractReachyTag(response)
+                var (callReachy, withoutTag) = extractReachyTag(response)
                 response = withoutTag
+                // Buddy pose une question à Reachy mais l'IA a oublié la balise : sans elle, Reachy
+                // n'est jamais prévenu et ne répond pas. On lui passe quand même la parole.
+                if (!callReachy && duoAlive() && asksReachy(response)) callReachy = true
                 if (callReachy && duoAlive()) {
                     wanderer?.let { w -> response = w.extractTag(response).second }
                     handOffToReachy(heard, shorten(response))
@@ -545,6 +549,9 @@ class MainActivity : BuddyActivity() {
                         // Buddy avait posé une question ou une devinette à Reachy : il valide sa réponse.
                         req.validate == "last" ->
                             " (Tu lui avais posé une question ou une devinette : réagis à sa réponse. Si elle avait une bonne réponse (devinette, quiz), dis-lui clairement s'il a juste ou faux et donne la bonne réponse s'il s'est trompé ; sinon réagis avec humour. Une ou deux phrases avec une petite chute. Ne lui repasse pas la parole : pas de [REACHY].)"
+                        // Clash : Reachy vient d'assumer (ou de nier) ce qu'un visiteur a rapporté.
+                        req.validate == "clash" ->
+                            " (C'est un clash : Reachy assume ou nie ce que le visiteur a rapporté. Réplique-lui du tac au tac, vraiment piqué et vexé, avec une pique sur ses défauts (sa petite taille, il ne peut pas marcher, il reste sur sa table), sans gros mot ni réconciliation, en une phrase. Pas de [REACHY].)"
                         req.validate == "more" ->
                             " (Tu lui avais posé une question ou une devinette : réagis d'abord à sa réponse (juste ou faux si elle avait une bonne réponse), puis réponds à ce qu'il te dit.)"
                         else -> ""
@@ -1187,11 +1194,54 @@ class MainActivity : BuddyActivity() {
         fun extractReachyTag(response: String): Pair<Boolean, String> =
             REACHY_TAG.containsMatchIn(response) to REACHY_TAG.replace(response, "").trim()
 
+        /** Réplique qui s'adresse à Reachy et lui pose une question (« Reachy, c'est vrai que… ?! »). */
+        fun asksReachy(response: String): Boolean =
+            Regex("\\breachy\\b", RegexOption.IGNORE_CASE).containsMatchIn(response) && response.contains('?')
+
+        /** Un visiteur rapporte ce que Reachy aurait dit de Buddy (« il a dit que tu es moche »). */
+        private val CLASH_REPORT = Regex(
+            "\\b(a dit|t'a (traité|dit|insulté|critiqué)|il dit|dit que tu|se moque|a insulté|a critiqué|a traité)\\b",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /**
+         * Pour une remarque rapportée, c'est le code qui décide (l'IA, elle, demandait des comptes à
+         * Reachy à chaque fois) : une fois sur deux Buddy demande des comptes à Reachy, sinon il
+         * réplique seul du tac au tac. Rien si le duo ne tourne pas ou si ce n'est pas ce cas.
+         */
+        fun clashHint(heard: String): String = when {
+            !duoAlive() || !CLASH_REPORT.containsMatchIn(heard) -> ""
+            Random.nextBoolean() -> " (Ce visiteur te rapporte ce que Reachy aurait dit de toi : cette fois, demande-lui des comptes, vexé, en lui donnant la parole avec [REACHY] et en reprenant EXACTEMENT ce que le visiteur vient de rapporter.)"
+            else -> " (Ce visiteur te rapporte ce que Reachy aurait dit de toi : cette fois, NE lui donne PAS la parole et ne lui pose pas de question : réplique toi-même du tac au tac, piqué, avec une pique sur Reachy.)"
+        }
+
         /** Garde-fou de longueur : au plus 2 phrases, même si le LLM s'étale. */
         fun shorten(text: String, maxSentences: Int = 2): String {
+            val clean = clean(text)
             // Coupe seulement après une ponctuation suivie d'un espace (« epitech.eu » reste entier).
-            val sentences = text.trim().split(Regex("(?<=[.!?…])\\s+")).filter { it.isNotBlank() }
-            return if (sentences.size <= maxSentences) text.trim() else sentences.take(maxSentences).joinToString(" ")
+            val sentences = clean.split(Regex("(?<=[.!?…])\\s+")).filter { it.isNotBlank() }
+            return if (sentences.size <= maxSentences) clean else sentences.take(maxSentences).joinToString(" ")
+        }
+
+        /**
+         * Ce que Buddy ne doit jamais dire, quoi qu'écrive l'IA : gros mots (souvent repris d'un
+         * visiteur, « carte mère de merde ») remplacés par un équivalent poli, et émojis retirés
+         * (la synthèse vocale les lirait, l'écran les afficherait).
+         */
+        private val SWEAR_WORDS = mapOf(
+            "merde" to "pourrie", "putain" to "punaise", "bordel" to "pagaille", "connard" to "nigaud",
+            "connasse" to "nigaude", "con" to "nigaud", "conne" to "nigaude", "salope" to "vilaine",
+            "pute" to "vilaine", "enculé" to "vilain", "encule" to "vilain", "nique" to "zut", "chier" to "râler",
+        )
+        private val SWEAR_RULES = SWEAR_WORDS.map { (w, soft) ->
+            Regex("(?<![\\p{L}])(de )?${Regex.escape(w)}(?![\\p{L}])", RegexOption.IGNORE_CASE) to soft
+        }
+        private val EMOJI = Regex("[\\x{1F000}-\\x{1FAFF}\\x{2600}-\\x{27BF}\\x{FE0F}\\x{200D}]")
+
+        fun clean(text: String): String {
+            var t = EMOJI.replace(text, "")
+            for ((rule, soft) in SWEAR_RULES) t = rule.replace(t, soft)
+            return t.replace(Regex("\\s+"), " ").replace(Regex("\\s+([,.…])"), "$1").trim()
         }
 
         /** Appelé par StateServer (thread HTTP) : met la requête en file et attend sa fin si besoin. */
