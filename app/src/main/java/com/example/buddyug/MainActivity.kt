@@ -163,7 +163,10 @@ class MainActivity : BuddyActivity() {
         // (repris de l'instance précédente si BuddyOS a recréé l'activité)
         stateServer = sharedServer ?: try {
             StateServer(applicationContext, STATE_SERVER_PORT).also {
-                it.start()
+                // Sans délai de lecture : par défaut NanoHTTPD coupe une connexion muette au bout
+                // de 5 s, or l'écran et duo.py ne font qu'écouter le WebSocket. Ils étaient
+                // déconnectés toutes les ~7 s et perdaient les messages diffusés entre-temps.
+                it.start(0)
                 sharedServer = it
                 Log.i(TAG, "StateServer démarré sur le port $STATE_SERVER_PORT")
             }
@@ -199,6 +202,8 @@ class MainActivity : BuddyActivity() {
             put("state", state)
             // "chat": "start" / "stop" : discussion sans fin Buddy–Reachy (lu par duo.py).
             if (chat != null) put("chat", chat)
+            // Jauge de complicité Buddy × Reachy (affichée tant que le duo tourne).
+            if (duoAlive()) duoRelation?.let { put("relation", it) }
             // Duo : "speaker": "reachy" = c'est Reachy qui dit `response` (pas Buddy) ;
             // "heardFrom": "reachy" = `heard` vient de Reachy, pas d'un visiteur. L'écran affiche
             // alors Reachy comme un interlocuteur à part entière.
@@ -1019,7 +1024,8 @@ class MainActivity : BuddyActivity() {
             val messages = JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system")
-                    put("content", SYSTEM_PROMPT)
+                    // Duo : Buddy connaît sa relation avec Reachy (souvenirs communs, complicité…).
+                    put("content", if (duoAlive() && duoRelationNote.isNotBlank()) "$SYSTEM_PROMPT\n\n$duoRelationNote" else SYSTEM_PROMPT)
                 })
                 for (i in 0 until conversationHistory.length()) put(conversationHistory.getJSONObject(i))
             }
@@ -1124,6 +1130,10 @@ class MainActivity : BuddyActivity() {
         /** L'orchestrateur duo tourne : sans lui, Buddy ne passe jamais la parole (personne ne répondrait). */
         fun duoAlive(): Boolean = System.currentTimeMillis() - duoLastSeen < DUO_ALIVE_MS
 
+        /** Relation avec Reachy (duo.py) : consigne ajoutée au prompt, et scores pour l'écran. */
+        @Volatile var duoRelationNote = ""
+        @Volatile var duoRelation: JSONObject? = null
+
         /** Discussion Buddy–Reachy en cours (« discute avec Reachy » … « stop », question, 5 min). */
         @Volatile var duoChatActive = false
         @Volatile private var duoChatStartedAt = 0L
@@ -1190,6 +1200,16 @@ class MainActivity : BuddyActivity() {
             duoLastSeen = System.currentTimeMillis()
             val holdAfter = body.optLong("hold_after_ms", 0L).coerceIn(0L, DUO_MAX_HOLD_MS)
             when (kind) {
+                // Relation Buddy × Reachy (duo.py, après chaque échange) : consigne pour l'IA de Buddy
+                // et jauge de complicité sur l'écran.
+                "relation" -> {
+                    duoRelationNote = body.optString("note", "")
+                    duoRelation = JSONObject().apply {
+                        for (k in listOf("complicite", "estime", "confiance")) put(k, body.optInt(k, 0).coerceIn(0, 100))
+                    }
+                    Log.i(TAG, "Relation avec Reachy : $duoRelation")
+                    return JSONObject().put("ok", true)
+                }
                 "hold" -> {
                     val ms = body.optLong("ms", 0L).coerceIn(0L, DUO_MAX_HOLD_MS)
                     // ms = -1 : simple battement de l'orchestrateur, ne touche pas à l'écoute.

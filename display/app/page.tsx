@@ -86,6 +86,14 @@ export default function Page() {
         <img className="logo" src="/epitech-logo.svg" alt="Epitech" />
         <span className="org">La Réunion</span>
         <span className="event">&lt;{update.event ?? 'Salon de l’Étudiant'}/&gt;</span>
+        {update.relation && (
+          // Duo : la relation Buddy × Reachy grandit au fil de leurs échanges (duo.py, Relation).
+          <span className="bond" title={`Estime ${update.relation.estime} · Confiance ${update.relation.confiance}`}>
+            Complicité Buddy × Reachy
+            <span className="bond-bar" aria-hidden><i style={{ width: `${update.relation.complicite}%` }} /></span>
+            {update.relation.complicite}%
+          </span>
+        )}
         <span className={`live ${connected ? 'on' : ''}`}>{connected ? 'En direct' : 'Connexion…'}</span>
       </header>
 

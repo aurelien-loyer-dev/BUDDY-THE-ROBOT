@@ -343,3 +343,23 @@ body {
   .pixels { display: none; }
 }
 
+
+/* Duo : jauge de complicité Buddy × Reachy dans l'en-tête (champ "relation"). */
+.bond {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.7em;
+  white-space: nowrap;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--together);
+  /* fond plein : les pixels décoratifs de l'en-tête passent derrière */
+  position: relative;
+  z-index: 1;
+  background: var(--blue);
+  padding: 0.3em 0.6em;
+}
+.bond + .live { margin-left: 2vw; }
+.bond-bar { width: 8vw; min-width: 60px; height: 0.55em; background: rgb(255 255 255 / 0.18); }
+.bond-bar i { display: block; height: 100%; background: var(--together); transition: width 1.2s ease-out; }

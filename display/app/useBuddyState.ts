@@ -36,6 +36,14 @@ export interface BuddyUpdate {
   heardFrom?: Speaker
   /** Duo : 'start' / 'stop' de la discussion sans fin (« discute avec Reachy »). */
   chat?: 'start' | 'stop'
+  /** Duo : relation Buddy × Reachy (0..100), présente tant que le duo tourne. */
+  relation?: Relation
+}
+
+export interface Relation {
+  complicite: number
+  estime: number
+  confiance: number
 }
 
 export type Speaker = 'buddy' | 'reachy'
