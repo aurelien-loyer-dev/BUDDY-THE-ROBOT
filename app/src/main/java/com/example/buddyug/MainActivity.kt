@@ -113,6 +113,7 @@ class MainActivity : BuddyActivity() {
         current = null
         sharedWanderer = null
         sharedServer = null
+        releaseSttTasks()
         wanderer?.stop()
         // Au lancement, le Companion détruit et recrée l'activité avant que le
         // SDK soit connecté : stopCamera() lève alors une NPE qui tue le process
@@ -365,12 +366,9 @@ class MainActivity : BuddyActivity() {
 
     private fun startConversationLoop() {
         Thread.sleep(500)
-        try {
-            BuddySDK.Speech.createGoogleSTTTask(Locale.FRENCH).initialize()
-        } catch (e: Exception) {
-            // Warmup best-effort : si ça échoue (ex: focus micro pas encore
-            // possédé par l'app), le premier vrai appel STT sera juste plus lent.
-        }
+        // Pré-chauffe : la tâche de reconnaissance de la première écoute (elle servira, contrairement
+        // à l'ancienne tâche jetable qui n'était jamais fermée et restait ouverte dans BuddyOS).
+        try { prepareNextSttTask() } catch (e: Exception) { /* réessayé à la première écoute */ }
         val greeting = EventConfig.GREETING
         broadcastState("speaking", response = greeting)
         speakSync(greeting)
@@ -383,6 +381,7 @@ class MainActivity : BuddyActivity() {
             // (sinon deux boucles se disputaient le micro et répondaient en double).
             if (current !== this) {
                 Log.i(TAG, "Boucle de conversation de l'ancienne activité arrêtée")
+                releaseSttTasks()
                 return
             }
             try {
@@ -913,6 +912,18 @@ class MainActivity : BuddyActivity() {
         return task
     }
 
+    /**
+     * Ferme les tâches de reconnaissance de cette activité (en cours et préparée d'avance).
+     * Sinon elles restent ouvertes dans le service vocal de BuddyOS après une relance : plusieurs
+     * reconnaissances tournaient en parallèle (« streaming recognize » ×3) et une phrase pouvait
+     * finir dans une tâche orpheline — il fallait la répéter.
+     */
+    private fun releaseSttTasks() {
+        listOfNotNull(currentSttTask, reusableSttTask).forEach { t -> try { t.stop() } catch (e: Exception) {} }
+        currentSttTask = null
+        reusableSttTask = null
+    }
+
     private fun prepareNextSttTask() {
         try {
             val task = BuddySDK.Speech.createGoogleSTTTask(Locale.FRENCH)
@@ -1006,6 +1017,7 @@ class MainActivity : BuddyActivity() {
     /** Se fait relancer par le Companion BuddyOS (même chemin que `./buddy restart` : rend le focus). */
     private fun selfRelaunch(reason: String) {
         Log.w(TAG, "Relance de l'app par le Companion : $reason")
+        releaseSttTasks()
         try {
             startActivity(android.content.Intent().apply {
                 component = android.content.ComponentName("com.bfr.buddy.companion", "com.bfr.buddy.utils.ActivityLauncher")
@@ -1053,6 +1065,15 @@ class MainActivity : BuddyActivity() {
                 val content = choice.getJSONObject("message").optString("content").trim()
                 if (choice.optString("finish_reason") == "length" || content.isEmpty()) {
                     Log.w(TAG, "Réponse tronquée ou vide sur $model, modèle suivant")
+                    continue
+                }
+                // qwen s'arrête parfois après quelques mots tout en signalant une fin normale
+                // (« [REACHY] Reach », Buddy disait « Reach ») : réponse trop courte = modèle suivant.
+                val words = content.replace(Regex("\\[\\s*[A-Za-z_]+\\s*]"), " ").trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                val unclosedQuote = content.count { it == '«' } > content.count { it == '»' }
+                val noEnding = !content.trimEnd().matches(Regex("(?s).*[.!?…»\"')]$"))  // devinette coupée en « … Qu » malgré beaucoup de mots
+                if ((words.size < 3 || unclosedQuote || noEnding) && model != GROQ_MODELS.last()) {
+                    Log.w(TAG, "Réponse incomplète sur $model (« $content »), modèle suivant")
                     continue
                 }
                 msg = content
@@ -1401,7 +1422,14 @@ class MainActivity : BuddyActivity() {
             RegexOption.IGNORE_CASE,
         )
 
-        fun fixNames(heard: String): String = REACHY_MISHEARD.replace(heard, "Reachy")
+        // « Reachy a dit… » est souvent entendu « héritier a dit… » : corrigé seulement devant « a dit ».
+        private val HERITIER_SAID = Regex(
+            "(?<![\\p{L}])h[ée]riti(?:er|é)(?=\\s+(?:a|t'a|m'a|nous a|vous a)\\s+dit)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun fixNames(heard: String): String =
+            HERITIER_SAID.replace(REACHY_MISHEARD.replace(heard, "Reachy"), "Reachy")
 
         /** Texte tel qu'il doit être prononcé par Buddy. */
         fun forSpeech(text: String): String =

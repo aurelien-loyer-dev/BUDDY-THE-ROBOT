@@ -16,7 +16,7 @@ Une seule base de code, deux apps installables côte à côte sur Buddy :
 - Tout le reste est commun (`app/src/main/`) : boucle Q&A, jeux, infos Epitech (`SystemPrompt.kt`), écran. Un correctif dans `main` profite aux deux.
 - Pour rendre un autre élément propre à un événement (ex. les jeux de `MarkerGames.kt`), déplacer le fichier de `main/` vers `salon/` **et** `jpo/` (une copie par flavor).
 - **Mode balade** (`Wanderer.kt`) : Buddy démarre **à l'arrêt**. Toucher le haut de la tête ou dire « va te promener » le lance ; « arrête-toi » ou un nouveau toucher l'arrête. Il roule au hasard, s'arrête à 1 m de tout obstacle (ToF + ultrasons) et fait demi-tour devant un vide. Quand on lui parle, il s'arrête, cherche la personne à la caméra et se tourne vers elle, puis reprend ce qu'il faisait (balade, suivi ou arrêt) après 20 s de silence. « Suis-moi » : il suit la personne détectée, toujours à 1 m minimum, **sans limite de temps, jusqu'à « stop »** (s'il la perd, il la cherche). « Arrête-toi » / « stop » : **arrêt définitif**, il ne repart que sur « va te promener » ou un toucher de tête. Les changements de mode ne viennent que des commandes vocales : une balise `[BALADE]` ou `[STOP]` ajoutée par l'IA est ignorée pendant un suivi ou un arrêt (`Wanderer.handleFromAi`). Il répond aux questions dans tous les modes (balade, suivi, arrêt, discussion). Si BuddyOS le laisse en arrière-plan plus de 20 s (Launcher au premier plan, Buddy sourd), il se fait relancer par le Companion, au plus une fois par minute. Pas de jeux à cartes dans ce mode (la caméra sert à repérer les personnes). Réglages (vitesses, distance, sens de rotation) : `companion object` de `Wanderer.kt`.
-- Les apps utilisent toutes le port 8080 : une seule doit tourner à la fois. `./buddy restart` arrête les deux avant de lancer la bonne. Pense à choisir dans le Companion BuddyOS quelle app démarre automatiquement.
+- Les apps utilisent toutes le port 8080 : une seule doit tourner à la fois. `./buddy restart` arrête les deux avant de lancer la bonne. C'est Balade qui démarre automatiquement au boot (`"Autostart": true` dans `/sdcard/Configs/Applications/com.example.buddyug.balade/config.json`, `false` pour Salon et JPO) : une seule app doit avoir `true`.
 
 ## Setup
 
@@ -40,11 +40,11 @@ Une fois `buddy.ip=<ip_du_robot>` renseigné dans `local.properties` (ou via `BU
 | `./buddy logs` | logs de l'app en direct (Ctrl+C pour quitter) |
 | `./buddy screen` | ouvre `http://<ip>:8080/` dans le navigateur |
 
-Toutes les commandes prennent l'événement en 2e argument (`./buddy deploy jpo`, `./buddy restart jpo`…), ou via `BUDDY_EVENT=jpo`. Par défaut : `salon`.
+Toutes les commandes prennent l'événement en 2e argument (`./buddy deploy jpo`, `./buddy restart jpo`…), ou via `BUDDY_EVENT=jpo`. Par défaut : `balade`.
 
 Comment `restart` relance l'app : BuddyCore refuse un `adb shell am start` direct de `MainActivity` (log « The activity will be restarted by companion », puis déconnexion du SDK). Au boot, le Companion ne lance pas l'app directement : il passe par son activité relais exportée `com.bfr.buddy.companion/com.bfr.buddy.utils.ActivityLauncher`, avec les extras `ActivityResultTracker_packageName_to_launch`, `ActivityResultTracker_activityName_to_launch` et `ActivityResultTracker_should_launch_with_isLockTask`. `restart` fait pareil après un `force-stop` : le Companion crée sa mission, donne le focus à l'app, et elle démarre normalement.
 
-`reboot` est à éviter sur batterie : le 2026-11-11, après un `adb reboot` sur batterie, Buddy est resté éteint (écran noir, plus sur le réseau) jusqu'à un rallumage manuel. Pendant le salon, garde-le branché.
+`reboot` est à éviter sur batterie : le 2026-11-11, après un `adb reboot` sur batterie, Buddy est resté éteint (écran noir, plus sur le réseau) jusqu'à un rallumage manuel. Pendant le salon, garde-le branché. Le 2026-11-30, même branché, il est aussi resté éteint après un reboot : reste à côté de lui pour le rallumer au bouton si besoin. Après le rallumage, Balade démarre seule.
 ## Fonctionnalités
 
 Buddy reste immobile. `MainActivity` fait tourner un robot conversationnel :

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pilotage de Buddy depuis le Mac : ./buddy deploy|restart|logs|status|screen [salon|jpo|balade]
 # IP du robot : buddy.ip=<ip> dans local.properties (ou variable BUDDY_IP).
-# Événement : 2e argument, ou variable BUDDY_EVENT (par défaut : salon).
+# Événement : 2e argument, ou variable BUDDY_EVENT (par défaut : balade).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -36,7 +36,7 @@ if [ "${1:-}" = net ]; then
   exit 0
 fi
 
-EVENT="${2:-${BUDDY_EVENT:-salon}}"
+EVENT="${2:-${BUDDY_EVENT:-balade}}"
 case "$EVENT" in
   salon) PKG=com.example.buddyug; GRADLE_TASK=installSalonDebug ;;
   jpo)   PKG=com.example.buddyug.jpo; GRADLE_TASK=installJpoDebug ;;
@@ -131,7 +131,7 @@ case "${1:-}" in
   screen) open_screen ;;
   *)
     cat <<EOF
-Usage : ./buddy <commande> [salon|jpo|balade]   (défaut : salon, ou \$BUDDY_EVENT)
+Usage : ./buddy <commande> [salon|jpo|balade]   (défaut : balade, ou \$BUDDY_EVENT)
   deploy   build écran + APK, installe, relance l'app, ouvre l'écran
   restart  relance l'app (sans redémarrer le robot) et attend qu'elle soit prête
   reboot   redémarre tout le robot (à garder pour les cas bloqués, sur secteur)
